@@ -1,0 +1,375 @@
+name: RoomVerse AI CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  release:
+    types: [published]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Mobile App Tests
+  mobile-test:
+    name: Mobile Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.0'
+          channel: 'stable'
+          cache: true
+      
+      - name: Get dependencies
+        working-directory: ./mobile
+        run: flutter pub get
+      
+      - name: Analyze code
+        working-directory: ./mobile
+        run: flutter analyze
+      
+      - name: Format check
+        working-directory: ./mobile
+        run: dart format --output=none --set-exit-if-changed .
+      
+      - name: Run tests
+        working-directory: ./mobile
+        run: flutter test --coverage
+      
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./mobile/coverage/lcov.info
+          flags: mobile
+
+  # Backend Tests
+  backend-test:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: roomverse_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install Poetry
+        run: pip install poetry
+      
+      - name: Configure Poetry
+        run: poetry config virtualenvs.create false
+      
+      - name: Install dependencies
+        working-directory: ./backend
+        run: poetry install --no-interaction
+      
+      - name: Run migrations
+        working-directory: ./backend
+        run: poetry run alembic upgrade head
+      
+      - name: Lint with Ruff
+        working-directory: ./backend
+        run: poetry run ruff check .
+      
+      - name: Format check with Black
+        working-directory: ./backend
+        run: poetry run black --check .
+      
+      - name: Type check with MyPy
+        working-directory: ./backend
+        run: poetry run mypy app/
+      
+      - name: Run tests
+        working-directory: ./backend
+        run: poetry run pytest --cov=app --cov-report=xml
+      
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./backend/coverage.xml
+          flags: backend
+
+  # AI Services Tests
+  ai-test:
+    name: AI Services Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        working-directory: ./ai_services
+        run: pip install -r requirements.txt
+      
+      - name: Run tests
+        working-directory: ./ai_services
+        run: pytest --cov=. --cov-report=xml
+      
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./ai_services/coverage.xml
+          flags: ai
+
+  # Web Tests
+  web-test:
+    name: Web Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      
+      - name: Install dependencies
+        working-directory: ./web
+        run: npm ci
+      
+      - name: Lint
+        working-directory: ./web
+        run: npm run lint
+      
+      - name: Type check
+        working-directory: ./web
+        run: npm run type-check
+      
+      - name: Test
+        working-directory: ./web
+        run: npm run test -- --coverage
+      
+      - name: Build
+        working-directory: ./web
+        run: npm run build
+      
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./web/coverage/lcov.info
+          flags: web
+
+  # Security Scan
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+      
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+      
+      - name: Run Snyk
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high
+
+  # Build Docker Images
+  build-images:
+    name: Build Docker Images
+    needs: [mobile-test, backend-test, ai-test, web-test]
+    if: github.event_name == 'push' || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service: [backend, ai-service, ar-service, web, nginx]
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/${{ matrix.service }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          target: ${{ matrix.service }}-prod
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Deploy to Staging
+  deploy-staging:
+    name: Deploy to Staging
+    needs: [build-images, security-scan]
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Deploy to Kubernetes
+        uses: azure/k8s-set-context@v3
+        with:
+          kubeconfig: ${{ secrets.KUBECONFIG_STAGING }}
+      
+      - name: Update images
+        run: |
+          kubectl set image deployment/backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/backend:latest -n staging
+          kubectl set image deployment/ai-service ai-service=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/ai-service:latest -n staging
+          kubectl set image deployment/ar-service ar-service=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/ar-service:latest -n staging
+          kubectl set image deployment/web web=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/web:latest -n staging
+      
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/backend -n staging --timeout=300s
+          kubectl rollout status deployment/ai-service -n staging --timeout=300s
+          kubectl rollout status deployment/ar-service -n staging --timeout=300s
+          kubectl rollout status deployment/web -n staging --timeout=300s
+      
+      - name: Run smoke tests
+        run: |
+          kubectl run smoke-test --image=curlimages/curl --rm -it --restart=Never -- \
+            curl -f http://backend.staging.svc.cluster.local:8000/health
+
+  # Deploy to Production
+  deploy-production:
+    name: Deploy to Production
+    needs: [build-images, security-scan]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Deploy to Kubernetes
+        uses: azure/k8s-set-context@v3
+        with:
+          kubeconfig: ${{ secrets.KUBECONFIG_PRODUCTION }}
+      
+      - name: Blue-Green Deploy
+        run: |
+          # Deploy to green environment
+          kubectl set image deployment/backend-green backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/backend:${{ github.event.release.tag_name }} -n production
+          kubectl set image deployment/ai-service-green ai-service=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/ai-service:${{ github.event.release.tag_name }} -n production
+          kubectl set image deployment/ar-service-green ar-service=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/ar-service:${{ github.event.release.tag_name }} -n production
+          kubectl set image deployment/web-green web=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/web:${{ github.event.release.tag_name }} -n production
+      
+      - name: Wait for green rollout
+        run: |
+          kubectl rollout status deployment/backend-green -n production --timeout=300s
+          kubectl rollout status deployment/ai-service-green -n production --timeout=300s
+          kubectl rollout status deployment/ar-service-green -n production --timeout=300s
+          kubectl rollout status deployment/web-green -n production --timeout=300s
+      
+      - name: Run smoke tests on green
+        run: |
+          kubectl run smoke-test-green --image=curlimages/curl --rm -it --restart=Never -- \
+            curl -f http://backend-green.production.svc.cluster.local:8000/health
+      
+      - name: Switch traffic to green
+        run: |
+          kubectl patch service backend -n production -p '{"spec":{"selector":{"version":"green"}}}'
+          kubectl patch service ai-service -n production -p '{"spec":{"selector":{"version":"green"}}}'
+          kubectl patch service ar-service -n production -p '{"spec":{"selector":{"version":"green"}}}'
+          kubectl patch service web -n production -p '{"spec":{"selector":{"version":"green"}}}'
+      
+      - name: Verify production
+        run: |
+          sleep 30
+          kubectl run smoke-test-prod --image=curlimages/curl --rm -it --restart=Never -- \
+            curl -f https://api.roomverse.ai/health
+      
+      - name: Cleanup blue
+        run: |
+          kubectl delete deployment backend-blue -n production --ignore-not-found=true
+          kubectl delete deployment ai-service-blue -n production --ignore-not-found=true
+          kubectl delete deployment ar-service-blue -n production --ignore-not-found=true
+          kubectl delete deployment web-blue -n production --ignore-not-found=true
+      
+      - name: Rename green to blue
+        run: |
+          kubectl patch deployment backend-green -n production -p '{"metadata":{"name":"backend-blue"}}'
+          kubectl patch deployment ai-service-green -n production -p '{"metadata":{"name":"ai-service-blue"}}'
+          kubectl patch deployment ar-service-green -n production -p '{"metadata":{"name":"ar-service-blue"}}'
+          kubectl patch deployment web-green -n production -p '{"metadata":{"name":"web-blue"}}'
+
+  # Notify
+  notify:
+    name: Notify
+    needs: [deploy-staging, deploy-production]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Slack notification
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: 'RoomVerse AI deployment ${{ job.status }}'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
