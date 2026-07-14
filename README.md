@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # RoomVerse AI - AI-Powered 3D Interior Design & Social Platform
 
 A production-ready cross-platform mobile application that uses AI, Computer Vision, AR, and 3D Reconstruction to transform real-world rooms into interactive digital twins.
@@ -283,3 +284,6 @@ MIT License - see [LICENSE](LICENSE) for details.
 ---
 
 Built with ❤️ by the RoomVerse Team
+=======
+# RoomVerse
+>>>>>>> bad933640eceebbc986c292b49b1b4743a184b23
